@@ -9,14 +9,21 @@ _quick: [{"name": "...", "command": "...", "desc": "..."}], правки чер�
 или файлом. Окружение: RELAY_HOST (127.0.0.1), RELAY_PORT (8090),
 RELAY_REDIRECT_PORT (80; 0 — выключить), RELAY_TITLE, RELAY_CONFIG.
 """
+import base64
+import fcntl
 import gzip
+import hashlib
 import html
 import json
 import os
+import pty
 import re
 import shutil
+import signal
 import socket
+import struct
 import subprocess
+import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -95,9 +102,10 @@ def quick_action(data):
             q = items[int(data.get("index"))]
         except Exception:
             return 400, {"ok": False, "error": "unknown quick process"}
-        rc, out, err = run(["sh", "-c", q["command"]], timeout=int(data.get("timeout") or 120))
+        rc, out, err = run(["sh", "-c", q["command"]], timeout=int(data.get("timeout") or 120), cwd="/")
+        both = "\n".join(x for x in (out, err) if x).strip()
         return 200, {"ok": rc == 0, "rc": rc, "name": q["name"],
-                     "output": (out or err or "").strip()[-4000:]}
+                     "output": both[-4000:]}
     if action == "add":
         name = str(data.get("name") or "").strip()
         cmd = str(data.get("command") or "").strip()
@@ -127,11 +135,261 @@ def quick_action(data):
     return 400, {"ok": False, "error": "unknown action"}
 
 
+CONFIG_MAX_BYTES = 262144
+
+
+def validate_config_text(text):
+    if len(text.encode("utf-8")) > CONFIG_MAX_BYTES:
+        return None, "конфиг слишком большой"
+    try:
+        cfg = json.loads(text)
+    except Exception as e:
+        return None, f"невалидный JSON: {e}"
+    if not isinstance(cfg, dict):
+        return None, "верхний уровень конфига должен быть объектом"
+    for k, v in cfg.items():
+        if k.startswith("_"):
+            if k == "_title":
+                if not isinstance(v, str):
+                    return None, "_title должен быть строкой"
+            elif k == "_cleanup":
+                if not isinstance(v, list) or not all(isinstance(x, dict) for x in v):
+                    return None, "_cleanup должен быть списком объектов"
+            elif k == "_quick":
+                if not isinstance(v, list):
+                    return None, "_quick должен быть списком"
+                for q in v:
+                    if not isinstance(q, dict) or not isinstance(q.get("name"), str) or not isinstance(q.get("command"), str) or not q["name"].strip() or not q["command"].strip():
+                        return None, "у каждого _quick нужны непустые name и command"
+            else:
+                return None, f"неизвестный служебный ключ: {k}"
+        elif not isinstance(v, dict):
+            return None, f"сервис {k}: значение должно быть объектом"
+    return cfg, None
+
+
+def read_config_text():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            return f.read(), None
+    except FileNotFoundError:
+        return "", None
+    except OSError as e:
+        return None, str(e)
+
+
+def save_config_text(text):
+    cfg, err = validate_config_text(text)
+    if err:
+        return 400, {"ok": False, "error": err}
+    if not text.endswith("\n"):
+        text += "\n"
+    try:
+        if os.path.exists(CONFIG_FILE):
+            shutil.copy2(CONFIG_FILE, CONFIG_FILE + ".bak")
+        tmp = CONFIG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, CONFIG_FILE)
+    except OSError as e:
+        return 500, {"ok": False, "error": f"не удалось записать конфиг: {e}"}
+    _STATUS[1] = None
+    return 200, {"ok": True}
+
+
+TERM_MAX = 6
+_TERM_SESSIONS = {}
+_TERM_LOCK = threading.Lock()
+
+
+def _relay_static(name):
+    try:
+        with open(os.path.join(DIR, "relay_static", name), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def xterm_css():
+    return "<style>\n" + _relay_static("xterm.min.css") + "\n</style>"
+
+
+def xterm_js():
+    return "<script>\n" + _relay_static("xterm.min.js") + "\n</script>\n<script>\n" + _relay_static("addon-fit.min.js") + "\n</script>"
+
+
+# ---------------------------------------------------------------- terminal (PTY + WebSocket)
+
+def _term_resize(fd, rows, cols):
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(2, rows), max(2, cols), 0, 0))
+    except Exception:
+        pass
+
+
+def _term_spawn(cols, rows):
+    master_fd, slave_fd = pty.openpty()
+    _term_resize(master_fd, rows, cols)
+    env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": os.environ.get("LANG", "C.UTF-8")}
+    shell = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+    try:
+        p = subprocess.Popen([shell, "-i"], stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, cwd="/", env=env,
+                             start_new_session=True, close_fds=True)
+    except Exception:
+        os.close(master_fd)
+        os.close(slave_fd)
+        raise
+    os.close(slave_fd)
+    _TERM_SESSIONS[p.pid] = {"fd": master_fd, "cols": cols, "rows": rows, "t": time.time()}
+    _term_cleanup()
+    return p.pid, master_fd
+
+
+def _term_close(pid):
+    sess = _TERM_SESSIONS.pop(pid, None)
+    if not sess:
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except Exception:
+        pass
+    try:
+        os.close(sess["fd"])
+    except Exception:
+        pass
+
+
+def _term_cleanup():
+    now = time.time()
+    for pid, s in list(_TERM_SESSIONS.items()):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            _term_close(pid)
+    live = sorted(_TERM_SESSIONS.items(), key=lambda kv: kv[1]["t"])
+    while len(live) > TERM_MAX:
+        _term_close(live.pop(0)[0])
+
+
+class _WS:
+    def __init__(self, rfile, sock):
+        self.rfile = rfile
+        self.sock = sock
+
+    def send(self, payload, opcode=1):
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        n = len(payload)
+        if n < 126:
+            head = bytes([0x80 | opcode, n])
+        elif n < 65536:
+            head = bytes([0x80 | opcode, 126]) + struct.pack("!H", n)
+        else:
+            head = bytes([0x80 | opcode, 127]) + struct.pack("!Q", n)
+        self.sock.sendall(head + payload)
+
+    def recv(self):
+        h = self.rfile.read(2)
+        if not h or len(h) < 2:
+            return None, None
+        b1, b2 = h[0], h[1]
+        opcode = b1 & 0x0F
+        n = b2 & 0x7F
+        if n == 126:
+            n = struct.unpack("!H", self.rfile.read(2))[0]
+        elif n == 127:
+            n = struct.unpack("!Q", self.rfile.read(8))[0]
+        mask = self.rfile.read(4) if b2 & 0x80 else None
+        data = self.rfile.read(n) if n else b""
+        if mask and data:
+            data = bytes(c ^ mask[i & 3] for i, c in enumerate(data))
+        return opcode, data
+
+    def close(self):
+        try:
+            self.send(b"", 8)
+        except Exception:
+            pass
+
+
+def ws_terminal(self, qs):
+    pid = None
+    cols = max(20, min(500, int((qs.get("cols") or ["80"])[0] or 80)))
+    rows = max(5, min(200, int((qs.get("rows") or ["24"])[0] or 24)))
+    try:
+        pid, fd = _term_spawn(cols, rows)
+    except Exception as e:
+        self._send(500, json.dumps({"error": f"pty: {e}"}))
+        return
+    key = base64.b64encode(os.urandom(16)).decode()
+    accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+    self.send_response(101, "Switching Protocols")
+    self.send_header("Upgrade", "websocket")
+    self.send_header("Connection", "Upgrade")
+    self.send_header("Sec-WebSocket-Accept", accept)
+    self.end_headers()
+    ws = _WS(self.rfile, self.connection)
+    self.close_connection = True
+
+    def reader():
+        try:
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                try:
+                    ws.send(chunk.decode("utf-8", "replace"), 1)
+                except Exception:
+                    break
+        except Exception:
+            pass
+        finally:
+            try:
+                ws.send(b"", 8)
+            except Exception:
+                pass
+            _term_close(pid)
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    try:
+        while True:
+            op, data = ws.recv()
+            if op is None:
+                break
+            if op == 8:
+                ws.send(b"", 8)
+                break
+            if op == 9:
+                ws.send(data, 10)
+                continue
+            if op not in (1, 2) or not data:
+                continue
+            try:
+                msg = json.loads(data.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            t_ = msg.get("t")
+            if t_ == "i":
+                try:
+                    os.write(fd, str(msg.get("d", "")).encode("utf-8"))
+                except Exception:
+                    break
+            elif t_ == "r":
+                _term_resize(fd, int(msg.get("r", 24)), int(msg.get("c", 80)))
+            elif t_ == "close":
+                break
+    except Exception:
+        pass
+    t.join(timeout=1)
+    _term_close(pid)
+
+
 # ---------------------------------------------------------------- processes
 
-def run(cmd, timeout=150):
+def run(cmd, timeout=150, cwd=None, env=None):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd, env=env)
         return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
@@ -426,6 +684,7 @@ HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{{title}}</title>
+{{xterm_css}}
 <style>
 :root{--bg:oklch(96.8% 0.008 85);--surface:oklch(99% 0.004 85);--surface-2:oklch(94.5% 0.008 85);--ink:oklch(22% 0.01 75);--muted:oklch(44% 0.012 80);--faint:oklch(50% 0.012 80);--line:oklch(88% 0.01 80);--line-2:oklch(80% 0.012 80);--accent:var(--ink);--accent-ink:var(--surface);--ok:oklch(48% 0.11 152);--bad:oklch(49% 0.17 28);--warn:oklch(54% 0.1 82);--code-bg:oklch(95% 0.008 85);--mono:ui-monospace,"SF Mono","JetBrains Mono","Cascadia Mono","IBM Plex Mono",Menlo,Consolas,monospace;--r:4px;--r-sm:3px}
 @media (prefers-color-scheme:dark){:root{--bg:oklch(17.5% 0.006 80);--surface:oklch(21% 0.008 80);--surface-2:oklch(25% 0.01 80);--ink:oklch(93% 0.006 85);--muted:oklch(73% 0.01 85);--faint:oklch(65% 0.01 85);--line:oklch(30% 0.01 80);--line-2:oklch(40% 0.012 80);--ok:oklch(78% 0.13 155);--bad:oklch(74% 0.15 28);--warn:oklch(82% 0.12 85);--code-bg:oklch(15.5% 0.006 80)}
@@ -501,7 +760,7 @@ pre.log{margin-top:8px;max-height:200px;overflow:auto;background:var(--code-bg);
 .qrow{display:grid;grid-template-columns:minmax(150px,1fr) auto;gap:14px;align-items:center;padding:13px 18px;border-bottom:1px solid var(--line)}
 .qrow:last-child{border-bottom:0}
 .qcmd{display:block;margin-top:5px;font-family:var(--mono);font-size:11.5px;color:var(--faint);word-break:break-all}
-.qform{display:flex;gap:8px;padding:12px 18px;border-top:1px solid var(--line)}
+.qform{display:flex;gap:8px;padding:12px 18px}
 .qform input{flex:1;min-width:0;background:var(--bg);color:var(--ink);border:1px solid var(--line-2);border-radius:var(--r-sm);padding:7px 10px;font:inherit;font-size:12px}
 .qform input:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
 .qform input::placeholder{color:var(--faint)}
@@ -513,6 +772,28 @@ pre.log{margin-top:8px;max-height:200px;overflow:auto;background:var(--code-bg);
 }
 .footer{margin-top:16px;color:var(--faint);font-size:11px}
 .footer code{font-family:var(--mono);font-size:11px;color:var(--muted)}
+.view[hidden]{display:none}
+.tabs{display:flex;gap:18px;margin-top:16px;border-bottom:1px solid var(--line-2)}
+.tab{appearance:none;background:transparent;border:0;margin:0;padding:10px 4px 8px;margin-bottom:-1px;border-bottom:2px solid transparent;font:inherit;font-size:10.5px;font-weight:600;letter-spacing:0.14em;text-transform:uppercase;color:var(--faint);cursor:pointer;transition:color .12s,border-color .12s}
+.tab:hover{color:var(--ink)}
+.tab.active{color:var(--ink);border-bottom-color:var(--ink)}
+.tab:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.config-body{padding:14px 18px 16px;display:flex;flex-direction:column;gap:10px}
+.config-meta{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--faint)}
+.config-meta code{font-family:var(--mono);font-size:11px;color:var(--muted)}
+#config-text{width:100%;min-height:320px;max-height:70vh;resize:vertical;background:var(--code-bg);border:1px solid var(--line);border-radius:var(--r-sm);color:var(--ink);font-family:var(--mono);font-size:12px;line-height:1.6;padding:12px;white-space:pre;overflow:auto;tab-size:2}
+#config-text:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
+.config-actions{display:flex;justify-content:flex-end;gap:8px}
+#config-out{margin-left:0;margin-right:0;margin-bottom:0}
+.term-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.term-tools{display:inline-flex;gap:2px}
+.term-tools .quiet{padding:3px 7px;min-height:24px;font-size:10.5px;letter-spacing:0.06em;text-transform:uppercase}
+.term-shell{background:#0f1011;padding:10px 12px 12px;border-bottom:1px solid var(--line)}
+.term-box{height:420px;overflow:hidden}
+.term-box .xterm{height:100%}
+.term-box .xterm-viewport{overflow-y:auto;background:#0f1011 !important}
+@media (max-width:760px){.term-box{height:300px}}
+
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(8px);background:var(--ink);color:var(--surface);padding:9px 14px 9px 13px;border-radius:var(--r-sm);font-size:12px;max-width:min(86vw,620px);opacity:0;pointer-events:none;transition:opacity .18s ease,transform .18s ease;z-index:50;box-shadow:inset 3px 0 0 var(--ok)}
 .toast.err{box-shadow:inset 3px 0 0 var(--bad)}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
@@ -546,7 +827,13 @@ button.go{min-height:34px}
   </div>
 </header>
 
-<section class="overview">
+<nav class="tabs" id="tabs" role="tablist" aria-label="Разделы">
+  <button type="button" class="tab active" role="tab" data-tab="panel" aria-selected="true">Статусы</button>
+  <button type="button" class="tab" role="tab" data-tab="cmd" aria-selected="false">Консоль</button>
+  <button type="button" class="tab" role="tab" data-tab="config" aria-selected="false">Конфиг</button>
+</nav>
+
+<section class="overview view" data-view="panel">
   <div class="hero" id="hero">
     <div class="numline"><span class="num" id="up-num">—</span><span class="of" id="of-num">из —</span></div>
     <div class="cap">сервисов работают</div>
@@ -571,7 +858,7 @@ button.go{min-height:34px}
   </div>
 </section>
 
-<main class="panel">
+<main class="panel view" data-view="panel">
   <div class="thead" aria-hidden="true">
     <span>сервис</span>
     <span>состояние</span>
@@ -584,7 +871,17 @@ button.go{min-height:34px}
   <div id="rows"></div>
 </main>
 
-<section class="panel quick" aria-label="Быстрые процессы">
+<section class="panel quick view" id="view-cmd" data-view="cmd" hidden aria-label="Консоль">
+  <div class="qhead term-head">
+    <span>Терминал</span>
+    <span class="term-tools">
+      <button type="button" class="quiet" id="term-clear" title="Очистить экран (Ctrl+L)">Очистить</button>
+      <button type="button" class="quiet" id="term-reconnect" title="Переподключить терминал">Переподключить</button>
+    </span>
+  </div>
+  <div class="term-shell">
+    <div class="term-box" id="term" aria-label="Терминал"></div>
+  </div>
   <div class="qhead">Быстрые процессы</div>
   <div id="quick-list"></div>
   <form id="quick-form" class="qform" autocomplete="off">
@@ -592,11 +889,27 @@ button.go{min-height:34px}
     <input id="q-cmd" placeholder="команда — sh -c" maxlength="1000" required>
     <button type="submit" class="go">Добавить</button>
   </form>
-  <pre class="log qout" id="q-out" hidden></pre>
 </section>
-<div class="footer">Сервисы перечислены в <code>{{config}}</code></div>
+
+<section class="panel quick view" data-view="config" hidden aria-label="Конфиг">
+  <div class="qhead">Конфиг</div>
+  <div class="config-body">
+    <div class="config-meta">
+      <span>Редактор конфига · <code id="config-path">—</code></span>
+      <span id="config-state">—</span>
+    </div>
+    <textarea id="config-text" spellcheck="false" aria-label="Содержимое конфига"></textarea>
+    <div class="config-actions">
+      <button type="button" class="quiet" id="config-reload">Обновить</button>
+      <button type="button" class="go" id="config-save">Сохранить</button>
+    </div>
+    <pre class="log qout" id="config-out" hidden></pre>
+  </div>
+</section>
+<div class="footer view" data-view="panel">Сервисы перечислены в <code>{{config}}</code></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+{{xterm_js}}
 <script>
 const $ = (id) => document.getElementById(id);
 const openLogs = new Set();
@@ -749,8 +1062,91 @@ const r = await fetch(url, {method: "POST", headers: {"Content-Type": "applicati
 return await r.json();
 };
 let lastQuick = null;
+let quickItems = [];
 let busyQuick = false;
+let term = null, termWs = null, termFit = null, termOpened = false;
+function termInit() {
+if (term) return;
+term = new Terminal({
+cursorBlink: true,
+fontFamily: '"JetBrains Mono","SF Mono","Cascadia Mono","IBM Plex Mono",Menlo,Consolas,monospace',
+fontSize: 13,
+lineHeight: 1.25,
+scrollback: 5000,
+convertEol: false,
+theme: {background: "#0f1011", foreground: "#d7d7d7", cursor: "#d7d7d7", cursorAccent: "#0f1011",
+selectionBackground: "#3a3d41", black: "#0f1011", red: "#e06c75", green: "#98c379",
+yellow: "#d8a657", blue: "#61afef", magenta: "#c678dd", cyan: "#56b6c2", white: "#d7d7d7",
+brightBlack: "#5c6370", brightRed: "#e06c75", brightGreen: "#98c379", brightYellow: "#d8a657",
+brightBlue: "#61afef", brightMagenta: "#c678dd", brightCyan: "#56b6c2", brightWhite: "#ffffff"},
+});
+termFit = new FitAddon.FitAddon();
+term.loadAddon(termFit);
+term.open($("term"));
+term.onData((d) => { if (termWs && termWs.readyState === 1) termWs.send(JSON.stringify({t: "i", d})); });
+term.attachCustomKeyEventHandler((ev) => {
+if (ev.type === "keydown" && ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === "v") {
+navigator.clipboard.readText().then((txt) => {
+if (txt && termWs && termWs.readyState === 1) termWs.send(JSON.stringify({t: "i", d: txt}));
+}).catch(() => {});
+return false;
+}
+return true;
+});
+try { new ResizeObserver(() => termResize()); } catch (e) {}
+termResize();
+}
+function termResize() {
+if (!term || !termFit) return;
+const box = $("term");
+if (!box.offsetParent || box.offsetWidth < 20) return;
+try { termFit.fit(); } catch (e) { return; }
+if (termWs && termWs.readyState === 1) termWs.send(JSON.stringify({t: "r", r: term.rows, c: term.cols}));
+}
+function termConnect() {
+if (term && termWs && (termWs.readyState === 0 || termWs.readyState === 1)) return;
+termInit();
+const proto = location.protocol === "https:" ? "wss:" : "ws:";
+const url = `${proto}//${location.host}/ws/term?cols=${term.cols || 80}&rows=${term.rows || 24}`;
+const ws = new WebSocket(url);
+ws.binaryType = "arraybuffer";
+termWs = ws;
+ws.onopen = () => {
+termOpened = true;
+term.focus();
+if (termWs === ws) ws.send(JSON.stringify({t: "r", r: term.rows, c: term.cols}));
+};
+ws.onmessage = (ev) => {
+if (typeof ev.data === "string") term.write(ev.data);
+else term.write(new Uint8Array(ev.data));
+};
+ws.onclose = () => {
+if (termWs === ws) { termWs = null; term.write("\r\n\x1b[33m[соединение закрыто]\x1b[0m\r\n"); }
+};
+ws.onerror = () => {};
+}
+function termEnsure(tab) {
+if (tab === "cmd") {
+if (!termOpened) setTimeout(() => { termResize(); termConnect(); setTimeout(termResize, 120); }, 30);
+else setTimeout(() => { termResize(); if (!termWs || termWs.readyState > 1) termConnect(); term && term.focus(); }, 30);
+} else if (termWs && termWs.readyState === 1) {
+termWs.send(JSON.stringify({t: "r", r: term.rows, c: term.cols}));
+}
+}
+function quickSendToTerm(q) {
+termEnsure("cmd");
+const send = () => {
+if (termWs && termWs.readyState === 1) {
+term.write(`\r\n\x1b[36m# ${q.name}\x1b[0m\r\n`);
+termWs.send(JSON.stringify({t: "i", d: q.command + "\n"}));
+term.focus();
+} else toast("Терминал ещё подключается…", "err");
+};
+if (termWs && termWs.readyState === 1) send();
+else { termConnect(); let n = 0; const t = setInterval(() => { if (termWs && termWs.readyState === 1 || ++n > 40) { clearInterval(t); send(); } }, 50); }
+}
 function renderQuick(items) {
+quickItems = items || [];
 const key = JSON.stringify(items || []);
 if (key === lastQuick) return;
 lastQuick = key;
@@ -771,8 +1167,8 @@ frag.appendChild(row);
 wrap.replaceChildren(frag);
 }
 async function quickBtn(action, i, btn) {
-if (busyQuick) return;
 if (action === "del") {
+if (busyQuick) return;
 if (!window.confirm("Удалить процесс из конфига?")) return;
 busyQuick = true;
 try {
@@ -785,26 +1181,11 @@ lastQuick = null;
 refresh();
 return;
 }
-busyQuick = true;
-btn.disabled = true;
-const out = $("q-out");
-out.hidden = false;
-out.textContent = "выполняется…";
-try {
-const d = await post("/api/quick", {action: "run", index: i});
-if (d && d.ok) {
-out.textContent = d.output || "(пусто)";
-toast(`${d.name || "Процесс"}: готово`, "ok");
-} else {
-out.textContent = "(код " + (d && d.rc != null ? d.rc : "?") + ")\n" + ((d && (d.output || d.error)) || "(пусто)");
-toast("Процесс завершился с ошибкой", "err");
-}
-} catch (e) {
-out.textContent = "Сервер не ответил на запрос";
-toast("Сервер не ответил на запрос", "err");
-}
-busyQuick = false;
-btn.disabled = false;
+const q = quickItems[i];
+if (!q) return;
+if (btn) btn.disabled = true;
+quickSendToTerm(q);
+setTimeout(() => { if (btn) btn.disabled = false; }, 900);
 }
 $("quick-form").addEventListener("submit", async (ev) => {
 ev.preventDefault();
@@ -821,6 +1202,76 @@ lastQuick = null; refresh();
 } catch (e) { toast("Сервер не ответил на запрос", "err"); }
 busyQuick = false;
 });
+let configLoaded = null;
+let configBusy = false;
+const tabsEl = $("tabs");
+function setConfigState(text) { $("config-state").textContent = text; }
+function switchTab(name) {
+tabsEl.querySelectorAll(".tab").forEach(b => {
+const on = b.dataset.tab === name;
+b.classList.toggle("active", on);
+b.setAttribute("aria-selected", on);
+});
+document.querySelectorAll(".view").forEach(v => { v.hidden = v.dataset.view !== name; });
+try { localStorage.setItem("relay-tab", name); } catch (e) {}
+if (name === "config" && configLoaded === null) loadConfig();
+termEnsure(name);
+}
+tabsEl.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+$("term-clear").addEventListener("click", () => { if (term) { term.clear(); term.focus(); } });
+$("term-reconnect").addEventListener("click", () => {
+if (termWs && termWs.readyState <= 1) termWs.send(JSON.stringify({t: "close"}));
+if (termWs) { try { termWs.close(); } catch (e) {} }
+termWs = null; termOpened = false;
+setTimeout(() => { termResize(); termConnect(); setTimeout(termResize, 120); }, 60);
+});
+async function loadConfig() {
+setConfigState("загружается…");
+try {
+const d = await (await fetch("/api/config")).json();
+if (d.error) { setConfigState("ошибка: " + d.error); return; }
+$("config-path").textContent = d.path || "—";
+$("config-text").value = d.text || "";
+configLoaded = d.text || "";
+$("config-out").hidden = true;
+setConfigState("загружено");
+} catch (e) { setConfigState("сервер не ответил"); }
+}
+async function saveConfig() {
+if (configBusy) return;
+configBusy = true;
+const btn = $("config-save"), out = $("config-out");
+btn.disabled = true;
+out.hidden = true;
+try {
+const d = await post("/api/config", {text: $("config-text").value});
+if (d && d.ok) {
+configLoaded = $("config-text").value;
+setConfigState("сохранено");
+toast("Конфиг сохранён", "ok");
+lastQuick = null;
+refresh();
+} else {
+setConfigState("не сохранено");
+out.textContent = (d && d.error) || "не удалось сохранить";
+out.hidden = false;
+toast("Конфиг не сохранён", "err");
+}
+} catch (e) {
+setConfigState("сервер не ответил");
+toast("Сервер не ответил на запрос", "err");
+}
+configBusy = false;
+btn.disabled = false;
+}
+$("config-text").addEventListener("input", () => {
+setConfigState($("config-text").value === configLoaded ? "загружено" : "есть несохранённые изменения");
+});
+$("config-reload").addEventListener("click", loadConfig);
+$("config-save").addEventListener("click", saveConfig);
+let savedTab = "panel";
+try { savedTab = localStorage.getItem("relay-tab") || "panel"; } catch (e) {}
+switchTab(["panel", "cmd", "config"].includes(savedTab) ? savedTab : "panel");
 refresh();
 setInterval(refresh, 5000);
 </script>
@@ -853,11 +1304,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path == "/ws/term" and (self.headers.get("Upgrade") or "").lower() == "websocket":
+            ws_terminal(self, parse_qs(urlsplit(self.path).query))
+            return
         if path in ("/", "/index.html"):
-            page = (HTML.replace("{{title}}", html.escape(panel_title()))
+            page = (HTML.replace("{{xterm_css}}", xterm_css())
+                        .replace("{{xterm_js}}", xterm_js())
+                        .replace("{{title}}", html.escape(panel_title()))
                         .replace("{{config}}", html.escape(CONFIG_FILE)))
             self._send(200, page, "text/html; charset=utf-8")
             return
+        for fname, ctype in (("xterm.min.js", "application/javascript; charset=utf-8"),
+                             ("addon-fit.min.js", "application/javascript; charset=utf-8"),
+                             ("xterm.min.css", "text/css; charset=utf-8")):
+            if path == "/static/" + fname:
+                try:
+                    with open(os.path.join(DIR, "relay_static", fname), "rb") as f:
+                        self._send(200, f.read(), ctype)
+                except OSError:
+                    self._send(404, json.dumps({"error": "not found"}))
+                return
         if path == "/api/status":
             self._send(200, json.dumps(build_status(), ensure_ascii=False))
             return
@@ -869,6 +1335,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"log": log}, ensure_ascii=False))
             else:
                 self._send(400, json.dumps({"error": "unknown service"}))
+            return
+        if path == "/api/config":
+            text, err = read_config_text()
+            if err:
+                self._send(500, json.dumps({"error": err}))
+                return
+            self._send(200, json.dumps({"path": CONFIG_FILE, "text": text}, ensure_ascii=False))
             return
         self._send(404, json.dumps({"error": "not found"}))
 
@@ -891,6 +1364,54 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, json.dumps({"ok": False, "error": "bad json"}))
                 return
             code, payload = quick_action(data if isinstance(data, dict) else {})
+            self._send(code, json.dumps(payload, ensure_ascii=False))
+            return
+        if urlsplit(self.path).path == "/api/run":
+            try:
+                n = min(int(self.headers.get("Content-Length", "0")), 65536)
+                data = json.loads(self.rfile.read(n).decode("utf-8"))
+            except Exception:
+                self._send(400, json.dumps({"ok": False, "error": "bad json"}))
+                return
+            cmd = data.get("command") if isinstance(data, dict) else None
+            if not isinstance(cmd, str) or not cmd.strip():
+                self._send(400, json.dumps({"ok": False, "error": "нужна команда"}))
+                return
+            if len(cmd) > 1000:
+                self._send(400, json.dumps({"ok": False, "error": "слишком длинно"}))
+                return
+            cwd = data.get("cwd") if isinstance(data, dict) else None
+            if not isinstance(cwd, str) or not cwd or not os.path.isdir(cwd):
+                cwd = "/"
+            script = cmd + '\nprintf "\\n__RELAY_RC=%s __RELAY_PWD=%s\\n" "$?" "${PWD:-$0}"'
+            try:
+                p = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
+                                   timeout=120, cwd=cwd, env={**os.environ, "PWD": cwd})
+                out = (p.stdout or "").rstrip("\n")
+                err = (p.stderr or "").strip()
+                new_cwd, rc = cwd, p.returncode
+                m = re.search(r"\n?__RELAY_RC=(\d+) __RELAY_PWD=([^\n]*)\n?$", out)
+                if m:
+                    out = out[:m.start()]
+                    rc = int(m.group(1))
+                    new_cwd = m.group(2).strip() or cwd
+                self._send(200, json.dumps({"ok": rc == 0, "rc": rc, "output": "\n".join(x for x in (out.strip(), err) if x)[-4000:],
+                                            "cwd": new_cwd}, ensure_ascii=False))
+            except subprocess.TimeoutExpired:
+                self._send(200, json.dumps({"ok": False, "rc": 124, "output": "timeout", "cwd": cwd}, ensure_ascii=False))
+            return
+        if urlsplit(self.path).path == "/api/config":
+            try:
+                n = min(int(self.headers.get("Content-Length", "0")), 300000)
+                data = json.loads(self.rfile.read(n).decode("utf-8"))
+            except Exception:
+                self._send(400, json.dumps({"ok": False, "error": "bad json"}))
+                return
+            text = data.get("text") if isinstance(data, dict) else None
+            if not isinstance(text, str) or not text.strip():
+                self._send(400, json.dumps({"ok": False, "error": "пустой конфиг"}))
+                return
+            code, payload = save_config_text(text)
             self._send(code, json.dumps(payload, ensure_ascii=False))
             return
         self._send(404, json.dumps({"error": "not found"}))
