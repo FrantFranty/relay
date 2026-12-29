@@ -1,0 +1,36 @@
+{
+  "_title": "Relay",
+  "_cleanup": [
+    {
+      "dir": "/var/log/example",
+      "match": "^app\\..+\\.log$",
+      "keep_days": 7
+    }
+  ],
+  "example-service": {
+    "name": "Example",
+    "desc": "что это за сервис",
+    "port": 8080,
+    "dash_url": "http://127.0.0.1:8080",
+    "health_urls": [
+      "http://127.0.0.1:8080/health"
+    ],
+    "pid_patterns": [
+      "^example-d "
+    ],
+    "start": [
+      "example-d",
+      "start"
+    ],
+    "stop": [
+      "example-d",
+      "stop"
+    ],
+    "restart": [
+      "example-d",
+      "restart"
+    ],
+    "log_file": "/var/log/example/app.log",
+    "log_lines": 30
+  }
+}
