@@ -17,6 +17,7 @@ import html
 import json
 import os
 import pty
+import pwd
 import re
 import shutil
 import signal
@@ -97,15 +98,6 @@ def save_quick(items):
 def quick_action(data):
     items = load_quick()
     action = data.get("action")
-    if action == "run":
-        try:
-            q = items[int(data.get("index"))]
-        except Exception:
-            return 400, {"ok": False, "error": "unknown quick process"}
-        rc, out, err = run(["sh", "-c", q["command"]], timeout=int(data.get("timeout") or 120), cwd="/")
-        both = "\n".join(x for x in (out, err) if x).strip()
-        return 200, {"ok": rc == 0, "rc": rc, "name": q["name"],
-                     "output": both[-4000:]}
     if action == "add":
         name = str(data.get("name") or "").strip()
         cmd = str(data.get("command") or "").strip()
@@ -122,7 +114,7 @@ def quick_action(data):
         except OSError as e:
             return 500, {"ok": False, "error": f"не удалось записать конфиг: {e}"}
         return 200, {"ok": True, "index": len(items) - 1}
-    if action == "delete":
+    if action in ("delete", "del"):
         try:
             del items[int(data.get("index"))]
         except Exception:
@@ -204,18 +196,10 @@ _TERM_LOCK = threading.Lock()
 
 def _relay_static(name):
     try:
-        with open(os.path.join(DIR, "relay_static", name), encoding="utf-8") as f:
+        with open(os.path.join(DIR, "relay_static", name), "rb") as f:
             return f.read()
     except OSError:
-        return ""
-
-
-def xterm_css():
-    return "<style>\n" + _relay_static("xterm.min.css") + "\n</style>"
-
-
-def xterm_js():
-    return "<script>\n" + _relay_static("xterm.min.js") + "\n</script>\n<script>\n" + _relay_static("addon-fit.min.js") + "\n</script>"
+        return b""
 
 
 # ---------------------------------------------------------------- terminal (PTY + WebSocket)
@@ -227,32 +211,68 @@ def _term_resize(fd, rows, cols):
         pass
 
 
+def _term_shell():
+    for cand in (os.environ.get("RELAY_SHELL"), os.environ.get("SHELL"),
+                 pwd.getpwuid(os.getuid()).pw_shell if hasattr(os, "getuid") else None):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("bash") or "/bin/sh"
+
+
+def _term_cwd():
+    for cand in (os.environ.get("RELAY_CWD"), os.path.expanduser("~")):
+        if cand and os.path.isdir(cand):
+            return cand
+    return "/"
+
+
 def _term_spawn(cols, rows):
     master_fd, slave_fd = pty.openpty()
     _term_resize(master_fd, rows, cols)
-    env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": os.environ.get("LANG", "C.UTF-8")}
-    shell = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+    env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor",
+           "LANG": os.environ.get("LANG", "C.UTF-8"), "SHELL": _term_shell()}
     try:
-        p = subprocess.Popen([shell, "-i"], stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, cwd="/", env=env,
-                             start_new_session=True, close_fds=True)
+        p = subprocess.Popen([env["SHELL"], "-i"], stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                             cwd=_term_cwd(), env=env, start_new_session=True, close_fds=True)
     except Exception:
         os.close(master_fd)
         os.close(slave_fd)
         raise
     os.close(slave_fd)
-    _TERM_SESSIONS[p.pid] = {"fd": master_fd, "cols": cols, "rows": rows, "t": time.time()}
+    with _TERM_LOCK:
+        _TERM_SESSIONS[p.pid] = {"fd": master_fd, "proc": p, "cols": cols, "rows": rows, "t": time.time()}
     _term_cleanup()
     return p.pid, master_fd
 
 
-def _term_close(pid):
-    sess = _TERM_SESSIONS.pop(pid, None)
-    if not sess:
-        return
+def _term_kill(pid):
     try:
         os.killpg(pid, signal.SIGTERM)
     except Exception:
         pass
+
+
+def _term_close(pid):
+    with _TERM_LOCK:
+        sess = _TERM_SESSIONS.pop(pid, None)
+    if not sess:
+        return
+    _term_kill(pid)
+    proc, th = sess.get("proc"), sess.get("thread")
+    if th and th is not threading.current_thread():
+        th.join(timeout=1.5)  # reader сам закроет fd, когда pty вернёт EOF
+    if proc is not None:
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
     try:
         os.close(sess["fd"])
     except Exception:
@@ -260,13 +280,14 @@ def _term_close(pid):
 
 
 def _term_cleanup():
-    now = time.time()
-    for pid, s in list(_TERM_SESSIONS.items()):
-        try:
-            os.kill(pid, 0)
-        except OSError:
+    with _TERM_LOCK:
+        items = list(_TERM_SESSIONS.items())
+    for pid, s in items:
+        proc = s.get("proc")
+        if (proc is not None and proc.poll() is not None) or not alive(pid):
             _term_close(pid)
-    live = sorted(_TERM_SESSIONS.items(), key=lambda kv: kv[1]["t"])
+    with _TERM_LOCK:
+        live = sorted(_TERM_SESSIONS.items(), key=lambda kv: kv[1]["t"])
     while len(live) > TERM_MAX:
         _term_close(live.pop(0)[0])
 
@@ -275,6 +296,7 @@ class _WS:
     def __init__(self, rfile, sock):
         self.rfile = rfile
         self.sock = sock
+        self.lock = threading.Lock()
 
     def send(self, payload, opcode=1):
         if isinstance(payload, str):
@@ -286,7 +308,8 @@ class _WS:
             head = bytes([0x80 | opcode, 126]) + struct.pack("!H", n)
         else:
             head = bytes([0x80 | opcode, 127]) + struct.pack("!Q", n)
-        self.sock.sendall(head + payload)
+        with self.lock:
+            self.sock.sendall(head + payload)
 
     def recv(self):
         h = self.rfile.read(2)
@@ -299,6 +322,8 @@ class _WS:
             n = struct.unpack("!H", self.rfile.read(2))[0]
         elif n == 127:
             n = struct.unpack("!Q", self.rfile.read(8))[0]
+        if n > 1048576:
+            return None, None
         mask = self.rfile.read(4) if b2 & 0x80 else None
         data = self.rfile.read(n) if n else b""
         if mask and data:
@@ -312,17 +337,25 @@ class _WS:
             pass
 
 
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
 def ws_terminal(self, qs):
-    pid = None
-    cols = max(20, min(500, int((qs.get("cols") or ["80"])[0] or 80)))
-    rows = max(5, min(200, int((qs.get("rows") or ["24"])[0] or 24)))
+    key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+    if not key or (self.headers.get("Upgrade") or "").lower() != "websocket":
+        self._send(400, json.dumps({"error": "bad websocket handshake"}))
+        return
+    try:
+        cols = max(20, min(500, int((qs.get("cols") or ["80"])[0] or 80)))
+        rows = max(5, min(200, int((qs.get("rows") or ["24"])[0] or 24)))
+    except ValueError:
+        cols, rows = 80, 24
     try:
         pid, fd = _term_spawn(cols, rows)
     except Exception as e:
         self._send(500, json.dumps({"error": f"pty: {e}"}))
         return
-    key = base64.b64encode(os.urandom(16)).decode()
-    accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+    accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
     self.send_response(101, "Switching Protocols")
     self.send_header("Upgrade", "websocket")
     self.send_header("Connection", "Upgrade")
@@ -337,20 +370,24 @@ def ws_terminal(self, qs):
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     break
-                try:
-                    ws.send(chunk.decode("utf-8", "replace"), 1)
-                except Exception:
-                    break
+                ws.send(chunk, 2)  # сырые байты: xterm сам собирает UTF-8
         except Exception:
             pass
         finally:
+            _term_close(pid)
             try:
                 ws.send(b"", 8)
             except Exception:
                 pass
-            _term_close(pid)
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
 
     t = threading.Thread(target=reader, daemon=True)
+    with _TERM_LOCK:
+        if pid in _TERM_SESSIONS:
+            _TERM_SESSIONS[pid]["thread"] = t
     t.start()
     try:
         while True:
@@ -376,13 +413,16 @@ def ws_terminal(self, qs):
                 except Exception:
                     break
             elif t_ == "r":
-                _term_resize(fd, int(msg.get("r", 24)), int(msg.get("c", 80)))
+                try:
+                    _term_resize(fd, int(msg.get("r", 24)), int(msg.get("c", 80)))
+                except Exception:
+                    pass
             elif t_ == "close":
                 break
     except Exception:
         pass
-    t.join(timeout=1)
     _term_close(pid)
+    t.join(timeout=1)
 
 
 # ---------------------------------------------------------------- processes
@@ -534,8 +574,7 @@ def service_state(sid, svc, port_map=None):
 
 def system_metrics():
     try:
-        parts = open("/proc/loadavg").read().split()
-        load = [float(parts[0]), float(parts[1]), float(parts[2])]
+        load = list(os.getloadavg())
     except Exception:
         load = [0, 0, 0]
     mem = {"total": 0, "avail": 0, "used": 0}
@@ -557,10 +596,9 @@ def system_metrics():
     except Exception:
         uptime_s = 0
     try:
-        p = subprocess.run(["df", "-B1", "/"], capture_output=True, text=True, timeout=5)
-        line = p.stdout.splitlines()[-1].split()
-        total, used = int(line[1]), int(line[2])
-        disk = {"total": total, "used": used, "pct": round(used / total * 100, 1) if total else 0}
+        du = shutil.disk_usage("/")
+        disk = {"total": du.total, "used": du.used,
+                "pct": round(du.used / du.total * 100, 1) if du.total else 0}
     except Exception:
         disk = {"total": 0, "used": 0, "pct": 0}
     return {"load": load, "mem": mem, "swap": swap, "disk": disk,
@@ -581,6 +619,13 @@ def host_info():
             if out:
                 info["ip"] = out[0]
                 break
+        except Exception:
+            pass
+    if not info["ip"]:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("10.255.255.255", 1))
+                info["ip"] = s.getsockname()[0]
         except Exception:
             pass
     _HOST_CACHE[:] = [time.time(), info]
@@ -684,7 +729,7 @@ HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{{title}}</title>
-{{xterm_css}}
+<link rel="stylesheet" href="/static/xterm.min.css">
 <style>
 :root{--bg:oklch(96.8% 0.008 85);--surface:oklch(99% 0.004 85);--surface-2:oklch(94.5% 0.008 85);--ink:oklch(22% 0.01 75);--muted:oklch(44% 0.012 80);--faint:oklch(50% 0.012 80);--line:oklch(88% 0.01 80);--line-2:oklch(80% 0.012 80);--accent:var(--ink);--accent-ink:var(--surface);--ok:oklch(48% 0.11 152);--bad:oklch(49% 0.17 28);--warn:oklch(54% 0.1 82);--code-bg:oklch(95% 0.008 85);--mono:ui-monospace,"SF Mono","JetBrains Mono","Cascadia Mono","IBM Plex Mono",Menlo,Consolas,monospace;--r:4px;--r-sm:3px}
 @media (prefers-color-scheme:dark){:root{--bg:oklch(17.5% 0.006 80);--surface:oklch(21% 0.008 80);--surface-2:oklch(25% 0.01 80);--ink:oklch(93% 0.006 85);--muted:oklch(73% 0.01 85);--faint:oklch(65% 0.01 85);--line:oklch(30% 0.01 80);--line-2:oklch(40% 0.012 80);--ok:oklch(78% 0.13 155);--bad:oklch(74% 0.15 28);--warn:oklch(82% 0.12 85);--code-bg:oklch(15.5% 0.006 80)}
@@ -909,7 +954,8 @@ button.go{min-height:34px}
 <div class="footer view" data-view="panel">Сервисы перечислены в <code>{{config}}</code></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-{{xterm_js}}
+<script src="/static/xterm.min.js"></script>
+<script src="/static/addon-fit.min.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const openLogs = new Set();
@@ -948,7 +994,7 @@ if (busy[svc.id]) {
 return `<button type="button" class="quiet" disabled data-svc="${esc(svc.id)}" data-act="${esc(busy[svc.id])}"><span class="spinner" style="margin-right:6px"></span>${BUSY_VERB[busy[svc.id]] || "…"}</button>`;
 }
 let html = "";
-if (svc.running) {
+if (svc.process_alive) {
 html += `<button type="button" class="quiet stop" data-svc="${esc(svc.id)}" data-act="stop">Остановить</button>`;
 html += `<button type="button" class="quiet" data-svc="${esc(svc.id)}" data-act="restart">Перезапустить</button>`;
 } else {
@@ -1093,7 +1139,8 @@ return false;
 }
 return true;
 });
-try { new ResizeObserver(() => termResize()); } catch (e) {}
+try { new ResizeObserver(() => termResize()).observe($("term")); } catch (e) {}
+window.addEventListener("resize", termResize);
 termResize();
 }
 function termResize() {
@@ -1172,7 +1219,7 @@ if (busyQuick) return;
 if (!window.confirm("Удалить процесс из конфига?")) return;
 busyQuick = true;
 try {
-const d = await post("/api/quick", {action: "del", index: i});
+const d = await post("/api/quick", {action: "delete", index: i});
 if (d && d.ok) { toast("Процесс удалён", "ok"); lastQuick = null; }
 else toast(d && d.error ? d.error : "Не удалось удалить", "err");
 } catch (e) { toast("Сервер не ответил на запрос", "err"); }
@@ -1283,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "Relay/3.1"
 
-    def _send(self, code, body, content_type="application/json"):
+    def _send(self, code, body, content_type="application/json", cache="no-store"):
         data = body.encode("utf-8") if isinstance(body, str) else body
         enc = ""
         if len(data) > 1024 and "gzip" in (self.headers.get("Accept-Encoding") or ""):
@@ -1292,7 +1339,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("Vary", "Accept-Encoding")
         if enc:
             self.send_header("Content-Encoding", enc)
@@ -1308,9 +1355,7 @@ class Handler(BaseHTTPRequestHandler):
             ws_terminal(self, parse_qs(urlsplit(self.path).query))
             return
         if path in ("/", "/index.html"):
-            page = (HTML.replace("{{xterm_css}}", xterm_css())
-                        .replace("{{xterm_js}}", xterm_js())
-                        .replace("{{title}}", html.escape(panel_title()))
+            page = (HTML.replace("{{title}}", html.escape(panel_title()))
                         .replace("{{config}}", html.escape(CONFIG_FILE)))
             self._send(200, page, "text/html; charset=utf-8")
             return
@@ -1318,10 +1363,10 @@ class Handler(BaseHTTPRequestHandler):
                              ("addon-fit.min.js", "application/javascript; charset=utf-8"),
                              ("xterm.min.css", "text/css; charset=utf-8")):
             if path == "/static/" + fname:
-                try:
-                    with open(os.path.join(DIR, "relay_static", fname), "rb") as f:
-                        self._send(200, f.read(), ctype)
-                except OSError:
+                data = _relay_static(fname)
+                if data:
+                    self._send(200, data, ctype, cache="public, max-age=86400")
+                else:
                     self._send(404, json.dumps({"error": "not found"}))
                 return
         if path == "/api/status":
@@ -1365,40 +1410,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
             code, payload = quick_action(data if isinstance(data, dict) else {})
             self._send(code, json.dumps(payload, ensure_ascii=False))
-            return
-        if urlsplit(self.path).path == "/api/run":
-            try:
-                n = min(int(self.headers.get("Content-Length", "0")), 65536)
-                data = json.loads(self.rfile.read(n).decode("utf-8"))
-            except Exception:
-                self._send(400, json.dumps({"ok": False, "error": "bad json"}))
-                return
-            cmd = data.get("command") if isinstance(data, dict) else None
-            if not isinstance(cmd, str) or not cmd.strip():
-                self._send(400, json.dumps({"ok": False, "error": "нужна команда"}))
-                return
-            if len(cmd) > 1000:
-                self._send(400, json.dumps({"ok": False, "error": "слишком длинно"}))
-                return
-            cwd = data.get("cwd") if isinstance(data, dict) else None
-            if not isinstance(cwd, str) or not cwd or not os.path.isdir(cwd):
-                cwd = "/"
-            script = cmd + '\nprintf "\\n__RELAY_RC=%s __RELAY_PWD=%s\\n" "$?" "${PWD:-$0}"'
-            try:
-                p = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
-                                   timeout=120, cwd=cwd, env={**os.environ, "PWD": cwd})
-                out = (p.stdout or "").rstrip("\n")
-                err = (p.stderr or "").strip()
-                new_cwd, rc = cwd, p.returncode
-                m = re.search(r"\n?__RELAY_RC=(\d+) __RELAY_PWD=([^\n]*)\n?$", out)
-                if m:
-                    out = out[:m.start()]
-                    rc = int(m.group(1))
-                    new_cwd = m.group(2).strip() or cwd
-                self._send(200, json.dumps({"ok": rc == 0, "rc": rc, "output": "\n".join(x for x in (out.strip(), err) if x)[-4000:],
-                                            "cwd": new_cwd}, ensure_ascii=False))
-            except subprocess.TimeoutExpired:
-                self._send(200, json.dumps({"ok": False, "rc": 124, "output": "timeout", "cwd": cwd}, ensure_ascii=False))
             return
         if urlsplit(self.path).path == "/api/config":
             try:

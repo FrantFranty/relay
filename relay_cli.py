@@ -54,15 +54,18 @@ def find_pid():
             return pid
     except Exception:
         pass
-    for p in Path("/proc").iterdir():
-        if not p.name.isdigit():
-            continue
-        try:
-            cmd = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "ignore")
-        except OSError:
-            continue
-        if str(APP) in cmd:
-            return int(p.name)
+    try:
+        for p in Path("/proc").iterdir():
+            if not p.name.isdigit():
+                continue
+            try:
+                cmd = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "ignore")
+            except OSError:
+                continue
+            if str(APP) in cmd:
+                return int(p.name)
+    except OSError:
+        pass
     return None
 
 
@@ -128,7 +131,11 @@ def status():
     try:
         uptime = time.time() - os.path.getmtime(f"/proc/{pid}")
     except Exception:
-        uptime = None
+        try:
+            r = subprocess.run(["ps", "-o", "etimes=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+            uptime = float(r.stdout.strip())
+        except Exception:
+            uptime = None
     uptime = f", uptime {int(uptime // 60)}м" if uptime else ""
     print(f"relay: запущен, pid {pid}{uptime}, http://{HOST}:{PORT}")
     return 0
