@@ -1123,7 +1123,6 @@ const openLogs = new Set();
 const LOG_CACHE = {};
 let lastData = null;
 let busy = {};
-const gb = (b) => (b / 1073741824).toFixed(2);
 const esc = (s) => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const up = (s) => {
 const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
@@ -1153,9 +1152,9 @@ render(d);
 function renderSystem(s, host) {
 $("host-ip").textContent = host.ip || host.name || "—";
 $("uptime").textContent = up(s.uptime_s);
-$("mem-v").textContent = gb(s.mem.used) + " / " + gb(s.mem.total) + " GB";
+$("mem-v").textContent = s.mem.total ? Math.round(s.mem.used / s.mem.total * 100) + "%" : "—";
 setBar("mem-bar", s.mem.total ? s.mem.used / s.mem.total : 0);
-$("swap-v").textContent = gb(s.swap.used) + " / " + gb(s.swap.total) + " GB";
+$("swap-v").textContent = s.swap.total ? Math.round(s.swap.used / s.swap.total * 100) + "%" : "—";
 setBar("swap-bar", s.swap.total ? s.swap.used / s.swap.total : 0);
 $("disk-v").textContent = (s.disk.used ? (s.disk.used / 1073741824).toFixed(0) + " / " + (s.disk.total / 1073741824).toFixed(0) + " GB " : "") + "(" + Math.round(s.disk.pct) + "%)";
 setBar("disk-bar", s.disk.pct / 100);
