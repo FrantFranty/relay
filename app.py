@@ -921,8 +921,8 @@ h1::before{content:"";width:8px;height:8px;background:var(--ink)}
 .mrow{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
 .mk{font-size:10px;text-transform:uppercase;letter-spacing:0.1em;color:var(--faint)}
 .mv{font-size:12px;color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}
-.mv b{font-weight:600}
-.mv small{font-size:10.5px;color:var(--muted)}
+.mv b{font-size:13px;font-weight:600}
+.mv small{font-size:10px;color:var(--muted)}
 .bar{height:6px;background:var(--line);overflow:hidden;margin-top:9px}
 .bar>div{height:100%;width:0;background:var(--ink);transition:width .45s ease,background-color .3s ease;-webkit-mask-image:repeating-linear-gradient(90deg,#000 0 4px,transparent 4px 6px);mask-image:repeating-linear-gradient(90deg,#000 0 4px,transparent 4px 6px)}
 .bar.warn>div{background:var(--warn)}
