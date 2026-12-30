@@ -723,19 +723,6 @@ def service_state(sid, svc, port_map=None, procs=None, pids=None, uptime=0.0):
     }
 
 
-def self_memory_mb():
-    try:
-        with open("/proc/self/statm") as f:
-            return round(int(f.read().split()[1]) * PAGE_SIZE / 1048576, 1)
-    except Exception:
-        try:
-            import resource
-            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            return round(rss / (1048576 if os.uname().sysname == "Darwin" else 1024), 1)
-        except Exception:
-            return None
-
-
 def system_metrics():
     try:
         load = list(os.getloadavg())
@@ -766,8 +753,7 @@ def system_metrics():
     except Exception:
         disk = {"total": 0, "used": 0, "pct": 0}
     return {"load": load, "mem": mem, "swap": swap, "disk": disk,
-            "uptime_s": uptime_s, "cpus": os.cpu_count() or 1,
-            "self_mb": self_memory_mb()}
+            "uptime_s": uptime_s, "cpus": os.cpu_count() or 1}
 
 
 _HOST_CACHE = [0, None]
@@ -922,7 +908,6 @@ h1::before{content:"";width:8px;height:8px;background:var(--ink)}
 .top-meta{display:flex;align-items:baseline;gap:18px;flex-wrap:wrap;font-size:11.5px}
 .top-meta .ip{color:var(--ink)}
 .top-meta .uptime{color:var(--muted);font-variant-numeric:tabular-nums}
-.top-meta .relay-mem{color:var(--faint);font-variant-numeric:tabular-nums;cursor:help}
 .overview{display:grid;grid-template-columns:auto minmax(0,1fr);gap:36px;align-items:end;padding:30px 0 26px}
 .hero{display:flex;flex-direction:column;gap:4px}
 .hero .numline{display:flex;align-items:baseline;gap:8px}
@@ -1046,7 +1031,6 @@ button.go{min-height:34px}
   <div class="top-meta">
     <span class="ip" id="host-ip">—</span>
     <span class="uptime" id="uptime">—</span>
-    <span class="relay-mem" id="relay-mem" title="Сколько памяти занимает сам процесс панели Relay (RSS)">—</span>
   </div>
 </header>
 
@@ -1062,8 +1046,12 @@ button.go{min-height:34px}
     <div class="cap">сервисов работают</div>
   </div>
   <div class="meters">
+    <div class="meter" title="Загрузка CPU за 1 минуту = load average / число ядер. 100% — все ядра заняты.">
+      <div class="mrow"><span class="mk">CPU</span><span class="mv" id="load-v">—</span></div>
+      <div class="bar" id="load-bar"><div></div></div>
+    </div>
     <div class="meter" title="Занятая оперативная память: MemTotal − MemAvailable">
-      <div class="mrow"><span class="mk">Память</span><span class="mv" id="mem-v">—</span></div>
+      <div class="mrow"><span class="mk">RAM</span><span class="mv" id="mem-v">—</span></div>
       <div class="bar" id="mem-bar"><div></div></div>
     </div>
     <div class="meter" title="Использованная swap-память">
@@ -1073,10 +1061,6 @@ button.go{min-height:34px}
     <div class="meter" title="Занято на корневом разделе /">
       <div class="mrow"><span class="mk">Диск</span><span class="mv" id="disk-v">—</span></div>
       <div class="bar" id="disk-bar"><div></div></div>
-    </div>
-    <div class="meter" title="Load average за 1 минуту — среднее число процессов в очереди на CPU. 1.0 на каждое ядро = полная загрузка; полоска показывает долю от числа ядер.">
-      <div class="mrow"><span class="mk">Нагрузка (1 мин)</span><span class="mv" id="load-v">—</span></div>
-      <div class="bar" id="load-bar"><div></div></div>
     </div>
   </div>
 </section>
@@ -1175,9 +1159,8 @@ $("swap-v").textContent = gb(s.swap.used) + " / " + gb(s.swap.total) + " GB";
 setBar("swap-bar", s.swap.total ? s.swap.used / s.swap.total : 0);
 $("disk-v").textContent = (s.disk.used ? (s.disk.used / 1073741824).toFixed(0) + " / " + (s.disk.total / 1073741824).toFixed(0) + " GB " : "") + "(" + Math.round(s.disk.pct) + "%)";
 setBar("disk-bar", s.disk.pct / 100);
-$("load-v").textContent = s.load[0].toFixed(2) + " из " + s.cpus + " ядер";
+$("load-v").textContent = Math.min(100, Math.round(s.load[0] / s.cpus * 100)) + "% (" + s.load[0].toFixed(2) + " / " + s.cpus + ")";
 setBar("load-bar", s.load[0] / s.cpus);
-$("relay-mem").textContent = s.self_mb != null ? "Relay " + s.self_mb + " MB" : "";
 }
 async function refreshSystem() {
 try {
