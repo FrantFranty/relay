@@ -891,6 +891,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Relay — панель сервисов сервера: статусы, метрики, логи и терминал.">
 <title>{{title}}</title>
 <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
 <link rel="stylesheet" href="/static/xterm.min.css">
@@ -960,8 +961,8 @@ button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var
 .logwrap{grid-column:1 / -1;margin-top:10px}
 details>summary{list-style:none;cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:6px;font-size:10.5px;text-transform:uppercase;letter-spacing:0.08em;color:var(--faint);padding:2px 0}
 details>summary::-webkit-details-marker{display:none}
-details>summary::before{content:"▸";font-size:9px}
-details[open]>summary::before{content:"▾"}
+details>summary::before{content:"+";width:8px;font-size:12px;line-height:1;text-align:center}
+details[open]>summary::before{content:"−"}
 details>summary:hover{color:var(--ink)}
 pre.log{margin-top:8px;max-height:200px;overflow:auto;background:var(--code-bg);border:1px solid var(--line);border-radius:var(--r-sm);padding:10px 12px;font-family:var(--mono);font-size:11.5px;line-height:1.55;color:var(--muted);white-space:pre-wrap;word-break:break-word}
 .empty{padding:26px 18px;color:var(--muted);font-size:12px}
