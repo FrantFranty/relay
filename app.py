@@ -799,29 +799,6 @@ def tail_log(path, lines=40):
 
 _STATUS = [0, None]
 STATUS_TTL = 0.8
-SELF_ID = "_relay"
-
-
-def self_service(procs=None, uptime=0.0):
-    pid = os.getpid()
-    info = group_info([pid], procs, uptime)
-    log_path = os.path.join(DIR, "dashboard.log")
-    return {
-        "id": SELF_ID,
-        "name": "Relay",
-        "desc": "панель (сам процесс)",
-        "port": PORT,
-        "dash_url": "",
-        "has_log": os.path.exists(log_path),
-        "running": True,
-        "process_alive": True,
-        "self": True,
-        "pid": pid,
-        "rss_mb": round(info["rss_mb"], 1) if info else None,
-        "cpu_pct": info["cpu_pct"] if info else None,
-        "etime": info["etime"] if info else None,
-        "health": {"ok": True, "detail": "process"},
-    }
 
 
 def build_status():
@@ -841,7 +818,6 @@ def build_status():
     else:
         port_map = listeners()
         services = [service_state(sid, svc, port_map) for sid, svc in svcs.items()]
-    services.append(self_service(procs, uptime))
     _STATUS[:] = [time.time(), {
         "system": system_metrics(),
         "services": services,
@@ -1146,7 +1122,7 @@ const openLogs = new Set();
 const LOG_CACHE = {};
 let lastData = null;
 let busy = {};
-const gb = (b) => (b / 1073741824).toFixed(1);
+const gb = (b) => (b / 1073741824).toFixed(2);
 const esc = (s) => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const up = (s) => {
 const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
@@ -1173,8 +1149,25 @@ const d = await (await fetch("/api/status")).json();
 render(d);
 } catch (e) {}
 }
+function renderSystem(s, host) {
+$("host-ip").textContent = host.ip || host.name || "—";
+$("uptime").textContent = up(s.uptime_s);
+$("mem-v").textContent = gb(s.mem.used) + " / " + gb(s.mem.total) + " GB";
+setBar("mem-bar", s.mem.total ? s.mem.used / s.mem.total : 0);
+$("swap-v").textContent = gb(s.swap.used) + " / " + gb(s.swap.total) + " GB";
+setBar("swap-bar", s.swap.total ? s.swap.used / s.swap.total : 0);
+$("disk-v").textContent = (s.disk.used ? (s.disk.used / 1073741824).toFixed(0) + " / " + (s.disk.total / 1073741824).toFixed(0) + " GB " : "") + "(" + Math.round(s.disk.pct) + "%)";
+setBar("disk-bar", s.disk.pct / 100);
+$("load-v").textContent = s.load[0].toFixed(1) + " из " + s.cpus;
+setBar("load-bar", s.load[0] / s.cpus);
+}
+async function refreshSystem() {
+try {
+const d = await (await fetch("/api/system")).json();
+renderSystem(d.system, d.host);
+} catch (e) {}
+}
 function actionsHTML(svc) {
-if (svc.self) return "";
 if (busy[svc.id]) {
 return `<button type="button" class="quiet" disabled data-svc="${esc(svc.id)}" data-act="${esc(busy[svc.id])}"><span class="spinner" style="margin-right:6px"></span>${BUSY_VERB[busy[svc.id]] || "…"}</button>`;
 }
@@ -1196,17 +1189,7 @@ renderQuick(d.quick);
 const active = document.activeElement;
 const focusKey = active && active.closest && active.closest("#rows") && active.dataset.act
 ? { svc: active.dataset.svc, act: active.dataset.act } : null;
-const s = d.system;
-$("host-ip").textContent = d.host.ip || d.host.name || "—";
-$("uptime").textContent = up(s.uptime_s);
-$("mem-v").textContent = gb(s.mem.used) + " / " + gb(s.mem.total) + " GB";
-setBar("mem-bar", s.mem.total ? s.mem.used / s.mem.total : 0);
-$("swap-v").textContent = gb(s.swap.used) + " / " + gb(s.swap.total) + " GB";
-setBar("swap-bar", s.swap.total ? s.swap.used / s.swap.total : 0);
-$("disk-v").textContent = (s.disk.used ? (s.disk.used / 1073741824).toFixed(0) + " / " + (s.disk.total / 1073741824).toFixed(0) + " GB " : "") + "(" + Math.round(s.disk.pct) + "%)";
-setBar("disk-bar", s.disk.pct / 100);
-$("load-v").textContent = s.load[0].toFixed(1) + " из " + s.cpus;
-setBar("load-bar", s.load[0] / s.cpus);
+renderSystem(d.system, d.host);
 const total = d.services.length;
 const upCount = d.services.filter(x => x.running).length;
 $("up-num").textContent = upCount;
@@ -1217,6 +1200,11 @@ if (!total) {
 wrap.innerHTML = `<div class="empty">Сервисов пока нет. Добавьте их в <code>${esc(d.config || "services.json")}</code> — панель подхватит изменения без перезапуска.</div>`;
 return;
 }
+const scrollPos = {};
+wrap.querySelectorAll("details[open]").forEach(det => {
+const pre = det.querySelector("pre");
+scrollPos[det.dataset.id] = pre ? pre.scrollTop : 0;
+});
 const frag = document.createDocumentFragment();
 for (const svc of d.services) {
 const st = svc.running ? "up" : (svc.process_alive ? "warn" : "down");
@@ -1255,6 +1243,13 @@ if (det.open && LOG_CACHE[svc.id] == null) loadLog(svc.id, pre);
 frag.appendChild(row);
 }
 wrap.replaceChildren(frag);
+wrap.querySelectorAll("details[open]").forEach(det => {
+const st = scrollPos[det.dataset.id];
+if (st != null) {
+const pre = det.querySelector("pre");
+if (pre) pre.scrollTop = st;
+}
+});
 if (focusKey) {
 const again = wrap.querySelector(`[data-svc="${CSS.escape(focusKey.svc)}"][data-act="${CSS.escape(focusKey.act)}"]`);
 if (again) again.focus({ preventScroll: true });
@@ -1506,7 +1501,7 @@ $("config-reload").addEventListener("click", loadConfig);
 $("config-save").addEventListener("click", saveConfig);
 let savedTab = "panel";
 try { savedTab = localStorage.getItem("relay-tab") || "panel"; } catch (e) {}
-let pollTimer = null, pollBusy = false;
+let pollTimer = null, sysTimer = null, pollBusy = false, sysBusy = false;
 async function pollTick() {
 pollTimer = null;
 if (document.visibilityState !== "visible" || activeTab !== "panel") return;
@@ -1517,13 +1512,26 @@ pollBusy = false;
 }
 pollTimer = setTimeout(pollTick, 1000);
 }
+async function sysTick() {
+sysTimer = null;
+if (document.visibilityState !== "visible" || activeTab !== "panel") return;
+if (!sysBusy) {
+sysBusy = true;
+await refreshSystem();
+sysBusy = false;
+}
+sysTimer = setTimeout(sysTick, 500);
+}
 function setPolling(on) {
 if (on && document.visibilityState === "visible" && activeTab === "panel") {
 if (!pollBusy) { pollBusy = true; refresh().finally(() => { pollBusy = false; }); }
 if (!pollTimer) pollTimer = setTimeout(pollTick, 1000);
+if (!sysTimer) sysTimer = setTimeout(sysTick, 500);
 } else {
 clearTimeout(pollTimer);
 pollTimer = null;
+clearTimeout(sysTimer);
+sysTimer = null;
 }
 }
 document.addEventListener("visibilitychange", () => setPolling(document.visibilityState === "visible"));
@@ -1575,17 +1583,16 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._send(404, json.dumps({"error": "not found"}))
                 return
+        if path == "/api/system":
+            self._send(200, json.dumps({"system": system_metrics(), "host": host_info()},
+                                       ensure_ascii=False))
+            return
         if path == "/api/status":
             self._send(200, json.dumps(build_status(), ensure_ascii=False))
             return
         if path == "/api/log":
             qs = parse_qs(urlsplit(self.path).query)
-            sid = (qs.get("service") or [""])[0]
-            if sid == SELF_ID:
-                log = tail_log(os.path.join(DIR, "dashboard.log"), 40)
-                self._send(200, json.dumps({"log": log}, ensure_ascii=False))
-                return
-            svc = load_services().get(sid)
+            svc = load_services().get((qs.get("service") or [""])[0])
             if svc:
                 log = tail_log(svc.get("log_file", ""), svc.get("log_lines", 40))
                 self._send(200, json.dumps({"log": log}, ensure_ascii=False))
