@@ -453,16 +453,86 @@ def alive(pid):
         return False
 
 
-def find_pids(svc):
+def _sysconf(name, default):
+    try:
+        return os.sysconf(name)
+    except Exception:
+        return default
+
+
+CLOCK_TICKS = _sysconf("SC_CLK_TCK", 100)
+PAGE_SIZE = _sysconf("SC_PAGE_SIZE", 4096)
+
+
+def proc_snapshot():
+    """Снимок /proc на Linux: (uptime, {pid: cmdline}) — без pgrep/ps."""
+    if not os.path.isdir("/proc"):
+        return None
+    try:
+        with open("/proc/uptime") as f:
+            uptime = float(f.read().split()[0])
+        names = os.listdir("/proc")
+    except Exception:
+        return None
+    procs = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore").strip()
+        except OSError:
+            continue
+        if cmd:
+            procs[int(name)] = cmd
+    return uptime, procs
+
+
+def proc_stat(pid, uptime):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            rest = f.read().decode("utf-8", "ignore").rsplit(")", 1)[1].split()
+        if rest[0] == "Z":
+            return None
+        ticks = int(rest[11]) + int(rest[12])
+        elapsed = max(uptime - int(rest[19]) / CLOCK_TICKS, 0.01)
+        return {
+            "rss_mb": int(rest[21]) * PAGE_SIZE / 1048576,
+            "cpu_pct": ticks / CLOCK_TICKS / elapsed * 100 if ticks else 0.0,
+            "etime_s": elapsed,
+        }
+    except Exception:
+        return None
+
+
+def fmt_etime(sec):
+    sec = int(sec)
+    d, sec = divmod(sec, 86400)
+    h, sec = divmod(sec, 3600)
+    m, s = divmod(sec, 60)
+    return (f"{d}-" if d else "") + f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def find_pids(svc, procs=None):
     pids = []
-    for pat in svc.get("pid_patterns") or []:
-        for pid in pgrep(pat):
-            if pid not in pids and alive(pid):
-                pids.append(pid)
+    if procs is not None:
+        for pat in svc.get("pid_patterns") or []:
+            try:
+                rx = re.compile(pat)
+            except re.error:
+                continue
+            for pid, cmd in procs.items():
+                if pid not in pids and rx.search(cmd):
+                    pids.append(pid)
+    else:
+        for pat in svc.get("pid_patterns") or []:
+            for pid in pgrep(pat):
+                if pid not in pids and alive(pid):
+                    pids.append(pid)
     if not pids and svc.get("pid_file"):
         try:
             pid = int(open(svc["pid_file"]).read().strip())
-            if alive(pid):
+            if alive(pid) and (procs is None or pid in procs):
                 pids.append(pid)
         except Exception:
             pass
@@ -491,10 +561,61 @@ def listeners():
     return out
 
 
-def group_info(pids):
-    """Сводка по процессам: один ps на все pid группы."""
+def listeners_for(pids):
+    """{pid: [TCP-порты LISTEN]} через /proc/net/tcp* и /proc/<pid>/fd — без ss."""
+    if not pids:
+        return {}
+    port_by_inode = {}
+    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(name) as f:
+                next(f, None)
+                for line in f:
+                    p = line.split()
+                    if len(p) > 9 and p[3] == "0A":
+                        port_by_inode[p[9]] = int(p[1].rsplit(":", 1)[1], 16)
+        except Exception:
+            continue
+    out = {}
+    for pid in pids:
+        ports = []
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if link.startswith("socket:["):
+                port = port_by_inode.get(link[8:-1])
+                if port is not None and port not in ports:
+                    ports.append(port)
+        if ports:
+            out[pid] = ports
+    return out
+
+
+def group_info(pids, procs=None, uptime=0.0):
+    """Сводка по процессам группы: из снимка /proc или запасным ps."""
     if not pids:
         return None
+    if procs is not None:
+        rows = []
+        for pid in pids:
+            info = proc_stat(pid, uptime)
+            if info:
+                rows.append({"pid": pid, **info})
+        if not rows:
+            return None
+        main = max(rows, key=lambda r: r["rss_mb"])
+        return {
+            "pid": main["pid"],
+            "rss_mb": round(sum(r["rss_mb"] for r in rows), 1),
+            "cpu_pct": round(sum(r["cpu_pct"] for r in rows), 1),
+            "etime": fmt_etime(main["etime_s"]),
+        }
     try:
         p = subprocess.run(
             ["ps", "-o", "pid=,rss=,pcpu=,etime=", "-p", ",".join(map(str, pids))],
@@ -522,25 +643,55 @@ def group_info(pids):
     }
 
 
+HEALTH_TTL = 3.0
+_HEALTH = {}
+_HEALTH_PENDING = set()
+_HEALTH_LOCK = threading.Lock()
+
+
+def _health_refresh(urls):
+    results = {}
+    for url in urls:
+        try:
+            with urlopen(url, timeout=2) as r:
+                body = r.read(300).decode("utf-8", "ignore")
+                results[url] = {"ok": True, "detail": " ".join(body.split())[:120]}
+        except Exception:
+            results[url] = {"ok": False, "detail": "no response"}
+    now = time.time()
+    with _HEALTH_LOCK:
+        for url, res in results.items():
+            _HEALTH[url] = {**res, "t": now}
+        _HEALTH_PENDING.difference_update(results)
+
+
 def health_check(urls):
     if not urls:
         return None  # нет HTTP-проверки — здоровье определяем по процессу
-    for url in urls:
-        try:
-            with urlopen(url, timeout=3) as r:
-                body = r.read(300).decode("utf-8", "ignore")
-                return {"ok": True, "detail": " ".join(body.split())[:120]}
-        except Exception:
-            continue
-    return {"ok": False, "detail": "no response"}
+    now = time.time()
+    with _HEALTH_LOCK:
+        cached = [_HEALTH.get(u) for u in urls]
+        todo = [u for u, c in zip(urls, cached)
+                if (c is None or now - c["t"] >= HEALTH_TTL) and u not in _HEALTH_PENDING]
+        if todo:
+            _HEALTH_PENDING.update(todo)
+            threading.Thread(target=_health_refresh, args=(todo,), daemon=True).start()
+    for c in cached:
+        if c and c["ok"]:
+            return {"ok": True, "detail": c["detail"]}
+    known = next((c for c in cached if c), None)
+    if known:
+        return {"ok": False, "detail": known["detail"]}
+    return {"ok": True, "detail": "checking"}
 
 
 # ---------------------------------------------------------------- state
 
-def service_state(sid, svc, port_map=None):
-    pids = find_pids(svc)
+def service_state(sid, svc, port_map=None, procs=None, pids=None, uptime=0.0):
+    if pids is None:
+        pids = find_pids(svc, procs)
     running = bool(pids)
-    info = group_info(pids) if running else None
+    info = group_info(pids, procs, uptime) if running else None
     port_map = port_map or {}
     listen = list(dict.fromkeys(p for pid in pids for p in port_map.get(pid, []))) if running else []
     urls = svc.get("health_urls") or []
@@ -647,14 +798,50 @@ def tail_log(path, lines=40):
 
 
 _STATUS = [0, None]
+STATUS_TTL = 0.8
+SELF_ID = "_relay"
+
+
+def self_service(procs=None, uptime=0.0):
+    pid = os.getpid()
+    info = group_info([pid], procs, uptime)
+    log_path = os.path.join(DIR, "dashboard.log")
+    return {
+        "id": SELF_ID,
+        "name": "Relay",
+        "desc": "панель (сам процесс)",
+        "port": PORT,
+        "dash_url": "",
+        "has_log": os.path.exists(log_path),
+        "running": True,
+        "process_alive": True,
+        "self": True,
+        "pid": pid,
+        "rss_mb": round(info["rss_mb"], 1) if info else None,
+        "cpu_pct": info["cpu_pct"] if info else None,
+        "etime": info["etime"] if info else None,
+        "health": {"ok": True, "detail": "process"},
+    }
 
 
 def build_status():
-    if _STATUS[1] and time.time() - _STATUS[0] < 2:
+    if _STATUS[1] and time.time() - _STATUS[0] < STATUS_TTL:
         return _STATUS[1]
     cfg = load_config()
-    port_map = listeners()
-    services = [service_state(sid, svc, port_map) for sid, svc in load_services(cfg).items()]
+    svcs = load_services(cfg)
+    snap = proc_snapshot()
+    uptime = 0.0
+    procs = None
+    if snap is not None:
+        uptime, procs = snap
+        pids_by = {sid: find_pids(svc, procs) for sid, svc in svcs.items()}
+        port_map = listeners_for([p for ps in pids_by.values() for p in ps])
+        services = [service_state(sid, svc, port_map, procs, pids_by[sid], uptime)
+                    for sid, svc in svcs.items()]
+    else:
+        port_map = listeners()
+        services = [service_state(sid, svc, port_map) for sid, svc in svcs.items()]
+    services.append(self_service(procs, uptime))
     _STATUS[:] = [time.time(), {
         "system": system_metrics(),
         "services": services,
@@ -815,8 +1002,6 @@ pre.log{margin-top:8px;max-height:200px;overflow:auto;background:var(--code-bg);
 .qform{flex-wrap:wrap}
 .qform input{flex-basis:100%}
 }
-.footer{margin-top:16px;color:var(--faint);font-size:11px}
-.footer code{font-family:var(--mono);font-size:11px;color:var(--muted)}
 .view[hidden]{display:none}
 .tabs{display:flex;gap:18px;margin-top:16px;border-bottom:1px solid var(--line-2)}
 .tab{appearance:none;background:transparent;border:0;margin:0;padding:10px 4px 8px;margin-bottom:-1px;border-bottom:2px solid transparent;font:inherit;font-size:10.5px;font-weight:600;letter-spacing:0.14em;text-transform:uppercase;color:var(--faint);cursor:pointer;transition:color .12s,border-color .12s}
@@ -951,7 +1136,6 @@ button.go{min-height:34px}
     <pre class="log qout" id="config-out" hidden></pre>
   </div>
 </section>
-<div class="footer view" data-view="panel">Сервисы перечислены в <code>{{config}}</code></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="/static/xterm.min.js"></script>
@@ -990,6 +1174,7 @@ render(d);
 } catch (e) {}
 }
 function actionsHTML(svc) {
+if (svc.self) return "";
 if (busy[svc.id]) {
 return `<button type="button" class="quiet" disabled data-svc="${esc(svc.id)}" data-act="${esc(busy[svc.id])}"><span class="spinner" style="margin-right:6px"></span>${BUSY_VERB[busy[svc.id]] || "…"}</button>`;
 }
@@ -1251,9 +1436,11 @@ busyQuick = false;
 });
 let configLoaded = null;
 let configBusy = false;
+let activeTab = "panel";
 const tabsEl = $("tabs");
 function setConfigState(text) { $("config-state").textContent = text; }
 function switchTab(name) {
+activeTab = name;
 tabsEl.querySelectorAll(".tab").forEach(b => {
 const on = b.dataset.tab === name;
 b.classList.toggle("active", on);
@@ -1263,6 +1450,7 @@ document.querySelectorAll(".view").forEach(v => { v.hidden = v.dataset.view !== 
 try { localStorage.setItem("relay-tab", name); } catch (e) {}
 if (name === "config" && configLoaded === null) loadConfig();
 termEnsure(name);
+setPolling(name === "panel");
 }
 tabsEl.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 $("term-clear").addEventListener("click", () => { if (term) { term.clear(); term.focus(); } });
@@ -1318,9 +1506,28 @@ $("config-reload").addEventListener("click", loadConfig);
 $("config-save").addEventListener("click", saveConfig);
 let savedTab = "panel";
 try { savedTab = localStorage.getItem("relay-tab") || "panel"; } catch (e) {}
+let pollTimer = null, pollBusy = false;
+async function pollTick() {
+pollTimer = null;
+if (document.visibilityState !== "visible" || activeTab !== "panel") return;
+if (!pollBusy) {
+pollBusy = true;
+await refresh();
+pollBusy = false;
+}
+pollTimer = setTimeout(pollTick, 1000);
+}
+function setPolling(on) {
+if (on && document.visibilityState === "visible" && activeTab === "panel") {
+if (!pollBusy) { pollBusy = true; refresh().finally(() => { pollBusy = false; }); }
+if (!pollTimer) pollTimer = setTimeout(pollTick, 1000);
+} else {
+clearTimeout(pollTimer);
+pollTimer = null;
+}
+}
+document.addEventListener("visibilitychange", () => setPolling(document.visibilityState === "visible"));
 switchTab(["panel", "cmd", "config"].includes(savedTab) ? savedTab : "panel");
-refresh();
-setInterval(refresh, 5000);
 </script>
 </body>
 </html>
@@ -1355,8 +1562,7 @@ class Handler(BaseHTTPRequestHandler):
             ws_terminal(self, parse_qs(urlsplit(self.path).query))
             return
         if path in ("/", "/index.html"):
-            page = (HTML.replace("{{title}}", html.escape(panel_title()))
-                        .replace("{{config}}", html.escape(CONFIG_FILE)))
+            page = HTML.replace("{{title}}", html.escape(panel_title()))
             self._send(200, page, "text/html; charset=utf-8")
             return
         for fname, ctype in (("xterm.min.js", "application/javascript; charset=utf-8"),
@@ -1374,7 +1580,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/log":
             qs = parse_qs(urlsplit(self.path).query)
-            svc = load_services().get((qs.get("service") or [""])[0])
+            sid = (qs.get("service") or [""])[0]
+            if sid == SELF_ID:
+                log = tail_log(os.path.join(DIR, "dashboard.log"), 40)
+                self._send(200, json.dumps({"log": log}, ensure_ascii=False))
+                return
+            svc = load_services().get(sid)
             if svc:
                 log = tail_log(svc.get("log_file", ""), svc.get("log_lines", 40))
                 self._send(200, json.dumps({"log": log}, ensure_ascii=False))
