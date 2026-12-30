@@ -892,6 +892,7 @@ HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{{title}}</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
 <link rel="stylesheet" href="/static/xterm.min.css">
 <style>
 :root{--bg:oklch(96.8% 0.008 85);--surface:oklch(99% 0.004 85);--surface-2:oklch(94.5% 0.008 85);--ink:oklch(22% 0.01 75);--muted:oklch(44% 0.012 80);--faint:oklch(50% 0.012 80);--line:oklch(88% 0.01 80);--line-2:oklch(80% 0.012 80);--accent:var(--ink);--accent-ink:var(--surface);--ok:oklch(48% 0.11 152);--bad:oklch(49% 0.17 28);--warn:oklch(54% 0.1 82);--code-bg:oklch(95% 0.008 85);--mono:ui-monospace,"SF Mono","JetBrains Mono","Cascadia Mono","IBM Plex Mono",Menlo,Consolas,monospace;--r:4px;--r-sm:3px}
@@ -917,7 +918,6 @@ h1::before{content:"";width:8px;height:8px;background:var(--ink)}
 .hero.all-up .num{color:var(--ok)}
 .meters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:22px;align-items:end}
 .meter{min-width:0}
-.meter[title]{cursor:help}
 .mrow{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
 .mk{font-size:10px;text-transform:uppercase;letter-spacing:0.1em;color:var(--faint)}
 .mv{font-size:12px;color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -1043,22 +1043,22 @@ button.go{min-height:34px}
 <section class="overview view" data-view="panel">
   <div class="hero" id="hero">
     <div class="numline"><span class="num" id="up-num">—</span><span class="of" id="of-num">из —</span></div>
-    <div class="cap">сервисов работают</div>
+    <div class="cap" id="hero-cap">сервисов работают</div>
   </div>
   <div class="meters">
-    <div class="meter" title="Загрузка CPU за 1 минуту = load average / число ядер. 100% — все ядра заняты.">
+    <div class="meter">
       <div class="mrow"><span class="mk">CPU</span><span class="mv" id="load-v">—</span></div>
       <div class="bar" id="load-bar"><div></div></div>
     </div>
-    <div class="meter" title="Занятая оперативная память: MemTotal − MemAvailable">
+    <div class="meter">
       <div class="mrow"><span class="mk">RAM</span><span class="mv" id="mem-v">—</span></div>
       <div class="bar" id="mem-bar"><div></div></div>
     </div>
-    <div class="meter" title="Использованная swap-память">
+    <div class="meter">
       <div class="mrow"><span class="mk">Swap</span><span class="mv" id="swap-v">—</span></div>
       <div class="bar" id="swap-bar"><div></div></div>
     </div>
-    <div class="meter" title="Занято на корневом разделе /">
+    <div class="meter">
       <div class="mrow"><span class="mk">Диск</span><span class="mv" id="disk-v">—</span></div>
       <div class="bar" id="disk-bar"><div></div></div>
     </div>
@@ -1082,8 +1082,8 @@ button.go{min-height:34px}
   <div class="qhead term-head">
     <span>Терминал</span>
     <span class="term-tools">
-      <button type="button" class="quiet" id="term-clear" title="Очистить экран (Ctrl+L)">Очистить</button>
-      <button type="button" class="quiet" id="term-reconnect" title="Переподключить терминал">Переподключить</button>
+      <button type="button" class="quiet" id="term-clear">Очистить</button>
+      <button type="button" class="quiet" id="term-reconnect">Переподключить</button>
     </span>
   </div>
   <div class="term-shell">
@@ -1159,7 +1159,7 @@ $("swap-v").textContent = gb(s.swap.used) + " / " + gb(s.swap.total) + " GB";
 setBar("swap-bar", s.swap.total ? s.swap.used / s.swap.total : 0);
 $("disk-v").textContent = (s.disk.used ? (s.disk.used / 1073741824).toFixed(0) + " / " + (s.disk.total / 1073741824).toFixed(0) + " GB " : "") + "(" + Math.round(s.disk.pct) + "%)";
 setBar("disk-bar", s.disk.pct / 100);
-$("load-v").textContent = Math.min(100, Math.round(s.load[0] / s.cpus * 100)) + "% (" + s.load[0].toFixed(2) + " / " + s.cpus + ")";
+$("load-v").textContent = Math.min(100, Math.round(s.load[0] / s.cpus * 100)) + "%";
 setBar("load-bar", s.load[0] / s.cpus);
 }
 async function refreshSystem() {
@@ -1195,7 +1195,10 @@ const total = d.services.length;
 const upCount = d.services.filter(x => x.running).length;
 $("up-num").textContent = upCount;
 $("of-num").textContent = "из " + total;
-$("hero").className = "hero " + (total === 0 ? "" : upCount === total ? "all-up" : "has-down");
+const n10 = upCount % 10, n100 = upCount % 100;
+$("hero-cap").textContent = (n100 > 10 && n100 < 20) ? "сервисов работают"
+: n10 === 1 ? "сервис работает" : (n10 >= 2 && n10 <= 4) ? "сервиса работают" : "сервисов работают";
+$("hero").className = "hero" + (total > 0 && upCount === total ? " all-up" : "");
 const wrap = $("rows");
 if (!total) {
 wrap.innerHTML = `<div class="empty">Сервисов пока нет. Добавьте их в <code>${esc(d.config || "services.json")}</code> — панель подхватит изменения без перезапуска.</div>`;
@@ -1213,7 +1216,7 @@ const label = st === "up" ? "работает" : st === "warn" ? "не отве�
 const mem = svc.rss_mb != null
 ? (svc.rss_mb >= 1024 ? (svc.rss_mb / 1024).toFixed(1) + " GB" : Math.round(svc.rss_mb) + " MB")
 : "—";
-const cpu = (svc.cpu_pct != null && svc.running) ? Math.round(svc.cpu_pct) + "%" : "—";
+const cpu = (svc.cpu_pct != null && svc.process_alive) ? Math.round(svc.cpu_pct) + "%" : "—";
 const row = document.createElement("div");
 row.className = "srow " + st;
 row.dataset.id = svc.id;
@@ -1576,7 +1579,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         for fname, ctype in (("xterm.min.js", "application/javascript; charset=utf-8"),
                              ("addon-fit.min.js", "application/javascript; charset=utf-8"),
-                             ("xterm.min.css", "text/css; charset=utf-8")):
+                             ("xterm.min.css", "text/css; charset=utf-8"),
+                             ("favicon.svg", "image/svg+xml")):
             if path == "/static/" + fname:
                 data = _relay_static(fname)
                 if data:
