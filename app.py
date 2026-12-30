@@ -1155,7 +1155,7 @@ function renderSystem(s, host) {
 $("host-ip").textContent = host.ip || host.name || "—";
 $("uptime").textContent = up(s.uptime_s);
 const fs = (b) => b >= 1073741824 ? (b / 1073741824).toFixed(b >= 10737418240 ? 0 : 1) + " GB" : Math.round(b / 1048576) + " MB";
-const mv = (id, pct, detail) => { $(id).innerHTML = `<b>${pct}</b>` + (detail ? ` <small>${detail}</small>` : ""); };
+const mv = (id, pct, detail) => { $(id).innerHTML = (detail ? `<small>${detail}</small> ` : "") + `<b>${pct}</b>`; };
 mv("mem-v", s.mem.total ? Math.round(s.mem.used / s.mem.total * 100) + "%" : "—", s.mem.total ? fs(s.mem.used) + " / " + fs(s.mem.total) : "");
 setBar("mem-bar", s.mem.total ? s.mem.used / s.mem.total : 0);
 mv("swap-v", s.swap.total ? Math.round(s.swap.used / s.swap.total * 100) + "%" : "—", s.swap.total ? fs(s.swap.used) + " / " + fs(s.swap.total) : "");
